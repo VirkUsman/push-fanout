@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fanout_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+
+      rabbitmq:
+        # The management image, not the plain one: the queue age alarm reads
+        # head_message_timestamp from the management API, and testing the
+        # service without the thing that watches it is half a test.
+        image: rabbitmq:3-management
+        ports: ['5672:5672', '15672:15672']
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping" --health-interval 10s
+          --health-timeout 5s --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - run: go build ./...
+      - run: go vet ./...
+      - name: Formatting
+        run: |
+          u=$(gofmt -l .)
+          if [ -n "$u" ]; then echo "gofmt would change:"; echo "$u"; exit 1; fi
+
+      # Without the broker or the database first, because the logic has to be
+      # testable without either and a skip that becomes permanent is how that
+      # stops being true.
+      - name: Test with nothing external
+        run: go test -race ./...
+
+      - name: Test against RabbitMQ and Postgres
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/fanout_test?sslmode=disable
+          AMQP_URL: amqp://guest:guest@localhost:5672/
+          RABBIT_MANAGEMENT_URL: http://guest:guest@localhost:15672
+        run: go test -race ./...
