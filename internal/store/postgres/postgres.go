@@ -12,6 +12,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -60,13 +61,26 @@ func (s *Store) Claim(ctx context.Context, eventID string, people []string) ([]s
 	return won, rows.Err()
 }
 
+// MarkSent and Release are planned on every call (pgx.QueryExecModeExec,
+// an unnamed statement) instead of through pgx's per-connection statement
+// cache. With the cache, Postgres switched the statement to a generic plan
+// after five runs, while the table still held a few hundred rows. That plan
+// used the primary key on event_id alone and filtered person_id, and it was
+// kept as the table grew. One event is up to 40,000 rows, so every 500 person
+// shard scanned all rows of the event written so far: the fan-out went
+// quadratic until the connection was replaced. auto_explain on the slow run
+// showed it: 70 MarkSent calls over 30 ms, the last ones at 250 ms, each
+// "Index Cond: (event_id = $1)" with "Filter: (person_id = ANY ($2))".
+// A plan made with the real array and the real table size uses both columns.
+// The join on unnest keeps that true for the lookup of each person.
 func (s *Store) MarkSent(ctx context.Context, eventID string, people []string) error {
 	if len(people) == 0 {
 		return nil
 	}
 	_, err := s.pool.Exec(ctx,
-		`UPDATE notified SET sent = true, sent_at = now()
-		  WHERE event_id = $1 AND person_id = ANY($2)`, eventID, people)
+		`UPDATE notified n SET sent = true, sent_at = now()
+		   FROM unnest($2::text[]) AS p(person_id)
+		  WHERE n.event_id = $1 AND n.person_id = p.person_id`, pgx.QueryExecModeExec, eventID, people)
 	if err != nil {
 		return fmt.Errorf("mark sent: %w", err)
 	}
@@ -81,8 +95,9 @@ func (s *Store) Release(ctx context.Context, eventID string, people []string) er
 		return nil
 	}
 	_, err := s.pool.Exec(ctx,
-		`DELETE FROM notified
-		  WHERE event_id = $1 AND person_id = ANY($2) AND NOT sent`, eventID, people)
+		`DELETE FROM notified n
+		  USING unnest($2::text[]) AS p(person_id)
+		  WHERE n.event_id = $1 AND n.person_id = p.person_id AND NOT n.sent`, pgx.QueryExecModeExec, eventID, people)
 	if err != nil {
 		return fmt.Errorf("release: %w", err)
 	}
