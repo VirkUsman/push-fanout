@@ -13,7 +13,7 @@ import (
 
 // TestFortyThousandWatchersFiveRepublishes is the headline case at full
 // size: 40,000 people become 80 shards, the same event is published five
-// times as an operator rerunning a job would, eight consumers race on a
+// times as an operator rerunning a job would, four consumers race on a
 // real Postgres, and each person is notified once with both of their
 // devices.
 func TestFortyThousandWatchersFiveRepublishes(t *testing.T) {

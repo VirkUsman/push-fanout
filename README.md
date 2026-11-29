@@ -228,7 +228,7 @@ Containers on a laptop are not a production broker. Treat these as a
 floor for the logic and the SQL, not a capacity plan.
 
 `TestFortyThousandWatchersFiveRepublishes` is the same size as a
-correctness test: five republishes of one event, eight consumers racing
+correctness test: five republishes of one event, four consumers racing
 on real Postgres, 80 shards, 40,000 people each notified once.
 
 ## What this does not do
