@@ -145,7 +145,20 @@ and nothing else changes, because the worker talks to an interface.
 ## How this is tested
 
     go test ./...                                   35 cases, in process
-    AMQP_URL=... DATABASE_URL=... go test ./...     58, adding the real broker and database
+    AMQP_URL=... DATABASE_URL=... go test ./...     60, adding the real broker and database
+
+Against throwaway containers on random ports:
+
+    docker run -d --name fo-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1::5432 postgres:16
+    docker run -d --name fo-mq -p 127.0.0.1::5672 -p 127.0.0.1::15672 rabbitmq:3-management
+    export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$(docker port fo-pg 5432/tcp | cut -d: -f2)/postgres?sslmode=disable"
+    export AMQP_URL="amqp://guest:guest@127.0.0.1:$(docker port fo-mq 5672/tcp | cut -d: -f2)/"
+    export RABBIT_MANAGEMENT_URL="http://guest:guest@127.0.0.1:$(docker port fo-mq 15672/tcp | cut -d: -f2)"
+    go test -race ./...
+    docker rm -f fo-pg fo-mq
+
+`docker compose up --build` starts the broker, the database and one
+consumer.
 
 The in process broker is not a mock. It implements the same interface, is held
 to the same conformance suite in `internal/queue/queuetest`, and adds one
@@ -173,6 +186,50 @@ safe for concurrent use, and the first version shared one between publishing
 and consuming. Consumers now open their own channel and publishes are
 serialised, which also stops a consumer sitting in a handler from blocking a
 publisher.
+
+## Measured
+
+Apple M1 Max (10 cores), Go 1.27, Postgres 16 and RabbitMQ 3 (management
+image) in Docker containers under Colima on the same machine, three
+iterations each.
+
+    go test -run '^$' -bench . -benchtime 3x ./internal/fanout
+
+Worker cost for one 500 watcher shard (claim, send, settle), with a
+recording sender:
+
+| Store | Time per shard | People per second |
+|---|---|---|
+| in memory | 1.83 ms | 273,000 |
+| Postgres | 9.27 ms | 54,000 |
+
+Forty thousand watchers (80 shards) through the real broker and database,
+published, consumed, claimed and settled, prefetch 4, asserting one
+notification per person and no duplicates after each iteration:
+
+| Consumers | Provider round trip per send | Time for 40,000 | People per second |
+|---|---|---|---|
+| 1 | none | 5.81 s | 6,886 |
+| 4 | none | 0.50 s | 80,051 |
+| 8 | none | 0.30 s | 131,639 |
+| 8 | 1 ms | 6.33 s | 6,320 |
+| 16 | 1 ms | 3.25 s | 12,292 |
+
+So "about 40,000 devices in a few seconds" holds on this setup, provided the
+provider call takes about a millisecond and there are 8 to 16 consumers.
+With a slower provider the provider is the limit, not the queue or the
+database: the sender here is called one person at a time inside a shard.
+The single consumer row is far slower than the Postgres cost per shard
+would predict (72 ms per shard against 9 ms), and I have not isolated why;
+it is a broker round trip per message at prefetch 4 on one consumer, not
+checked further. Run with several consumers.
+
+Containers on a laptop are not a production broker. Treat these as a
+floor for the logic and the SQL, not a capacity plan.
+
+`TestFortyThousandWatchersFiveRepublishes` is the same size as a
+correctness test: five republishes of one event, eight consumers racing
+on real Postgres, 80 shards, 40,000 people each notified once.
 
 ## What this does not do
 
