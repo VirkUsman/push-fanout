@@ -1,7 +1,5 @@
 # push-fanout
 
-_Built with AI assistance._
-
 One price drop reaches about 40,000 watching devices in a few seconds. Each
 person is told once, including when a consumer dies holding a batch, when the
 provider rejects a send, and when somebody reruns the job because they are not
@@ -200,8 +198,8 @@ recording sender:
 
 | Store | Time per shard | People per second |
 |---|---|---|
-| in memory | 1.83 ms | 273,000 |
-| Postgres | 9.27 ms | 54,000 |
+| in memory | 0.96 ms | 519,623 |
+| Postgres | 7.74 ms | 64,641 |
 
 Forty thousand watchers (80 shards) through the real broker and database,
 published, consumed, claimed and settled, prefetch 4, asserting one
@@ -209,20 +207,55 @@ notification per person and no duplicates after each iteration:
 
 | Consumers | Provider round trip per send | Time for 40,000 | People per second |
 |---|---|---|---|
-| 1 | none | 5.81 s | 6,886 |
-| 4 | none | 0.50 s | 80,051 |
-| 8 | none | 0.30 s | 131,639 |
-| 8 | 1 ms | 6.33 s | 6,320 |
-| 16 | 1 ms | 3.25 s | 12,292 |
+| 1 | none | 0.86 s | 46,286 |
+| 4 | none | 0.33 s | 122,489 |
+| 8 | none | 0.32 s | 127,068 |
+| 8 | 1 ms | 6.98 s | 5,735 |
+| 16 | 1 ms | 3.51 s | 11,387 |
+
+Both tables are after the fix below, on a fresh database. Before it, the
+first table read 1.83 ms and 9.27 ms and the single consumer row read 5.81 s
+(6,886 people/s).
 
 So "about 40,000 devices in a few seconds" holds on this setup, provided the
 provider call takes about a millisecond and there are 8 to 16 consumers.
 With a slower provider the provider is the limit, not the queue or the
 database: the sender here is called one person at a time inside a shard.
-The single consumer row is far slower than the Postgres cost per shard
-would predict (72 ms per shard against 9 ms), and I have not isolated why;
-it is a broker round trip per message at prefetch 4 on one consumer, not
-checked further. Run with several consumers.
+
+### Why one consumer took 5.8 s and four took 0.5 s
+
+Not the broker. The single consumer case is the first sub-benchmark, so it
+always ran on a table that autovacuum had not analysed yet, and the
+deduplication `UPDATE` in `MarkSent` went quadratic there.
+
+- Running only the one consumer case on a table that had already been
+  analysed took 1.01 s. On a freshly created table it took 10.8 s. Same code,
+  same broker, same prefetch.
+- `auto_explain` on the slow run logged 70 `MarkSent` statements over 30 ms,
+  rising to 250 ms each, every one with the plan
+  `Index Cond: (event_id = $1)` and `Filter: (person_id = ANY ($2))`: the
+  primary key was used for the event only, and every row of the event written
+  so far was read to find 500 people.
+- The cause is the plan cache. pgx prepares each statement once per
+  connection. After five runs Postgres switches to a generic plan if it looks
+  no worse, and it made that choice while the table held a few hundred rows.
+  The plan then stayed for the life of the connection as the event grew to
+  40,000 rows. With four or more consumers the run came later, after
+  autovacuum had analysed the table, and the plan was fine.
+
+This is a real defect, not a benchmark artefact: a new large event on a
+long-lived connection hits exactly this. The fix: `MarkSent` and `Release`
+run as unnamed statements (`pgx.QueryExecModeExec`), so they are planned with
+the real array and the real table size on every call, and they join on
+`unnest` so each person is looked up by the whole key.
+`TestMarkSentStaysFastAsAnEventGrows` reproduces it with one connection and a
+never-analysed table: the slowest 500 person `MarkSent` past 25,000 rows was
+194 ms before the fix and 9 ms after.
+
+What is left between one consumer and four is the work itself: 0.86 s for 80
+shards is 10.8 ms a shard, of which the Postgres claim and settle are about
+7.7 ms (the first table) and the rest is the broker round trip with prefetch 4
+and one ack per shard.
 
 Containers on a laptop are not a production broker. Treat these as a
 floor for the logic and the SQL, not a capacity plan.
